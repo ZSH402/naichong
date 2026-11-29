@@ -54,6 +54,36 @@
 **把过滤器的存在当成防护生效。** 为什么发生：看到 `sanitize()` 就放心。
 实际要问：它对**这个**输入形态生效吗？有没有绕过路径没走它？
 
+**把"没处理"当成缺陷。** 这是上一条的镜像，也是白盒最容易自我说服的方向。
+为什么发生：看到 A 层保留了某个字符、B 层把它当语义解释，路径就分叉了，
+于是写成"A 层漏了清洗"。但这个推理只证明了**差异存在**，没证明**A 层有义务消除它**。
+
+真机事故：Traefik 的 `sanitizePath` 对 `/a/..%2Fb/` 输出 `Path=/a/../b/`、
+`RawPath=/a/..%2Fb/`，`..` 没被消掉；后端 Python 把 `%2F` 解码成分隔符后
+normpath 成 `/a/b`。看起来像 Traefik 的 traversal 没洗干净，实际——
+
+- 项目自己的测试 `server_entrypoint_tcp_test.go` 里有一条
+  `desc: "path with traversal and encoded slash"`，断言就是这个输出。
+  **项目的测试明确固定了这个行为，那就不是遗漏。**
+- RFC 3986 §2.2：保留字符的编码形式与字面形式**不等价**，`/a/b` 与 `/a%2Fb`
+  是两个不同的 URI。Traefik 区分对待是合规的；后端把 `%2F` 解码成 `/`
+  再当分隔符解析，才违反这条规则。
+- Traefik 自己的 `security-decisions.md` 把这类明确列为 decline：
+  「The escape exists only because a given backend re-interprets it」。
+
+同一轮还有一条镜像误判：Caddy 的 `reverse_proxy` 不透传处理 RFC 7239 `Forwarded`。
+但 Caddy 文档从不承诺处理它，而 Go 标准库 `httputil.ReverseProxy` 的 `SetXForwarded`
+处理的正好是同样三个 `X-Forwarded-*`——与生态一致，不是缺陷。
+
+**应该**：在断言"某层该处理却没处理"之前，先找到**权威依据**，按强度排序——
+1. 项目自己的测试里有断言当前行为的用例（找到它就等于找到了"设计"）
+2. 项目文档 / 安全策略 / changelog 的明文承诺
+3. 规范条文（RFC 是否要求这一层消除该差异）
+4. 同生态主流实现的做法
+
+四条都拿不到，这条只能是「差异」，不是「缺陷」。
+**「差异 ≠ 缺陷」是白盒的第一道闸**：差异是观测，缺陷需要一条被违反的义务。
+
 **忽略框架层的隐式行为。** 为什么发生：只看业务代码，不看框架怎么绑定参数。
 Spring 的 `@ModelAttribute`、Rails 的 strong params、Django 的 ORM，
 各自有大量"看起来能注其实注不进去"和"看起来安全其实能注入"的边界。
