@@ -1336,10 +1336,15 @@ def run_round(st: dict, state_path: str) -> None:
     # 早先是两段独立的 if：上面 stalled 就设 guess，下面 progress 又设回 converge。
     # 十五行之内同一个字段被写两次，模型永远卡在 converge ↔ guess 的乒乓里，
     # 而 phase_switches 只在前一次自增，统计也是歪的。
-    signal = check_stall(st)
-    st["stall_reasons"] = signal.reasons
+    # 变量名不能叫 signal：函数内任何赋值都会让 `signal` 在这个函数里变成局部名，
+    # 于是上面超时分支的 `signal.SIGTERM` 变成"访问未赋值的局部变量"，
+    # 抛 UnboundLocalError —— 而这行赋值在超时判定**之后**，所以只有真的超时才会触发。
+    # 实测：Caddy 第 1 轮跑到时间上限，超时处理路径当场崩掉，整轮结果丢失。
+    # 换句话说，超时杀进程这条路径在此之前从未被真正执行过。
+    stall = check_stall(st)
+    st["stall_reasons"] = stall.reasons
     _phase_before = st["phase"]
-    if signal.stalled:
+    if stall.stalled:
         if _phase_before != "guess":
             st["phase"] = "guess"
             st["phase_switches"] = st.get("phase_switches", 0) + 1
@@ -1360,7 +1365,7 @@ def run_round(st: dict, state_path: str) -> None:
         st["last_progress_round"] = st["round"]
         # 已因停滞进入 guess 的这一轮不再抢回 converge——否则同轮乒乓。
         # 让停滞判定赢：它看的是跨轮累积信号，比单轮的 progress 更抗噪。
-        if st["phase"] == "guess" and not signal.stalled and _phase_before == "guess":
+        if st["phase"] == "guess" and not stall.stalled and _phase_before == "guess":
             st["phase"] = "converge"
             st["phase_switches"] += 1
     else:
