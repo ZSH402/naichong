@@ -523,9 +523,19 @@ def build_prompt(st: dict) -> str:
     idx = material_index(st["challenge"])
     mode_spec = load_mode_spec(st.get("mode", ""))
     spec = load_domain_spec(st.get("domain", ""))
-    lines = [
-        f"# 第 {st['round']} 轮 · 目标 {st['challenge']}"
-        + (f"（{st['domain']} 方向）" if st.get("domain") else ""),
+    # —— 缓存前缀优化 ——
+    #
+    # DeepSeek 的 context cache 是**前缀缓存**，按固定块（64 token）从前向后匹配，
+    # 遇到第一个不同的块就停止复用。原先 prompt 的第一行是
+    #   `# 第 {round} 轮 · 目标 {challenge}`
+    # 第二段是 `现在 {HH:MM}`，**每轮、每分钟都在变**，于是第一个块就 miss，
+    # 后面 20–30KB 的 spec（whitebox.md + web.md）虽然完全固定，一次也没被命中过。
+    # 实测这批作业缓存命中率接近 0，input 全部按未命中价计费。
+    #
+    # 现在把**完全固定**的内容放最前（目标名 → 本目标 → 领域规格），
+    # 把轮次/时钟/阶段/停滞告警这些动态内容统一压到末尾。
+    dynamic_head = [
+        f"**第 {st['round']} 轮** · 阶段 `{phase}`",
         "",
         f"**时钟**：现在 {now().strftime('%H:%M')}（北京时间），"
         f"本题剩余 **{left_min} 分钟**，截止 {datetime.fromtimestamp(st['deadline_ts'], BEIJING).strftime('%H:%M')}。",
@@ -535,11 +545,17 @@ def build_prompt(st: dict) -> str:
            else "不再沿着老路想。提出至少两条**可证伪**的新假设，先打最快能被证伪的那条。"),
         "",
     ]
+    lines = [
+        f"# 目标 {st['challenge']}"
+        + (f"（{st['domain']} 方向）" if st.get("domain") else ""),
+        "",
+    ]
 
     # 停滞告警：Archon 的经验是 stall 只在连续多轮上表现为模式，
     # 所以必须由外部（这里）在每轮开头当面点出，agent 自己看不见这个趋势。
     if st.get("stall_reasons"):
-        lines += [
+        dynamic_head += [
+            "",
             "⚠️ **检测到停滞**，上一轮结束时命中以下判据：",
             *[f"  - {r}" for r in st["stall_reasons"]],
             "",
@@ -551,6 +567,16 @@ def build_prompt(st: dict) -> str:
 
     if st.get("task_prompt"):
         lines += ["## 本目标", st["task_prompt"], ""]
+
+    # 领域规格紧跟在固定的本目标之后：这两块合起来就是缓存前缀的主体。
+    # 顺序原来是「本目标 → 资产概况 → 作战区 → 已排除 → 不变量 → 规格」，
+    # 中间三段全是动态的，把固定前缀切碎了。
+    if mode_spec:
+        lines += ["---", mode_spec, "---", ""]
+    if spec:
+        # 领域规格是角色，不是参考材料，所以紧跟本目标。
+        lines += ["---", spec, "---", ""]
+    lines += dynamic_head
 
     # 资产概况：agent 只看得到本轮材料，看不到"整个作业已经发现了什么、
     # 还有哪些完全没碰"。这两段把它缺失的全局视角补上。
@@ -658,12 +684,6 @@ def build_prompt(st: dict) -> str:
 
     # 方法论先于领域：黑盒/白盒决定的是"凭什么下结论"，
     # 领域规格只决定"往哪儿看"。顺序反了会让领域细节盖过判定纪律。
-    if mode_spec:
-        lines += ["---", mode_spec, "---", ""]
-    if spec:
-        # 领域规格放在最前面：它是角色，不是参考材料。
-        lines += ["---", spec, "---", ""]
-
     # 定额注入：只带最近的若干条，并且每条都截断。
     #
     # 这里曾经是全量平铺。跑满 20-40 轮后，几十条假设（statement ≤ 300 字 +
