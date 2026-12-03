@@ -38,7 +38,8 @@ from datetime import datetime, timedelta, timezone
 from pydantic import ValidationError
 
 from observation import Observation, ObservationPool, parse_observations
-from models import Excluded, Hypothesis, Invariant, RoundResult, StateView, check_stall
+from models import (Excluded, Hypothesis, Invariant, RoundResult, StateView,
+                    World, WorldEdge, WorldNode, BaselineSample, check_stall)
 from scopegate import Scope, ScopeGate
 from store import Store
 try:
@@ -501,6 +502,158 @@ def material_index(challenge: str, limit: int = 40) -> str:
     return "**附件索引**（只给了标识，按需取片段）\n" + "\n".join(rows[:limit])
 
 
+def _merge_world(base: dict, delta) -> dict:
+    """把一轮交回的 world 增量并进已有世界。
+
+    合并而不是覆盖，理由是这个模型要跨轮长出来：一轮只可能补几个节点、
+    几条边、一两个基线样本，整块替换会把之前几轮的积累清掉。
+
+    去重键分别选：
+      node   -> id                       实体唯一标识
+      edge   -> (src,dst,rel)            同一对实体可以有多条不同语义的边
+      base   -> (endpoint,shape)         同一端点在不同身份/形态下是不同基线
+      invar  -> statement                承诺的文本就是它的身份
+    """
+    def g(o, k, d=None):
+        return o.get(k, d) if isinstance(o, dict) else getattr(o, k, d)
+
+    out = dict(base or {})
+    dw = delta
+
+    for field in ("business", "note"):
+        v = g(dw, field, "")
+        if v:
+            out[field] = v
+
+    for field in ("roles", "dataflows"):
+        cur = list(out.get(field) or [])
+        seen = set(cur)
+        for item in (g(dw, field, []) or []):
+            if item and item not in seen:
+                cur.append(item); seen.add(item)
+        out[field] = cur
+
+    # nodes
+    nodes = {g(n, "id"): dict(n) if isinstance(n, dict) else n.model_dump()
+             for n in (out.get("nodes") or [])}
+    for n in (g(dw, "nodes", []) or []):
+        d = dict(n) if isinstance(n, dict) else n.model_dump()
+        nid = d.get("id")
+        if nid:
+            nodes[nid] = {**nodes.get(nid, {}), **{k: v for k, v in d.items() if v not in ("", None, [])}}
+    out["nodes"] = list(nodes.values())
+
+    # edges
+    edges = {(g(e, "src"), g(e, "dst"), g(e, "rel")): dict(e) if isinstance(e, dict) else e.model_dump()
+             for e in (out.get("edges") or [])}
+    for e in (g(dw, "edges", []) or []):
+        d = dict(e) if isinstance(e, dict) else e.model_dump()
+        key = (d.get("src"), d.get("dst"), d.get("rel"))
+        if key[0] and key[1]:
+            prev = edges.get(key, {})
+            edges[key] = {**prev, **{k: v for k, v in d.items() if v not in ("", None)}}
+    out["edges"] = list(edges.values())
+
+    # baseline
+    bl = {(g(b, "endpoint"), g(b, "shape")): dict(b) if isinstance(b, dict) else b.model_dump()
+          for b in (out.get("baseline") or [])}
+    for b in (g(dw, "baseline", []) or []):
+        d = dict(b) if isinstance(b, dict) else b.model_dump()
+        key = (d.get("endpoint"), d.get("shape"))
+        if key[0]:
+            bl[key] = {**bl.get(key, {}), **{k: v for k, v in d.items() if v not in ("", None)}}
+    out["baseline"] = list(bl.values())
+
+    # invariants
+    invs = {g(i, "statement"): dict(i) if isinstance(i, dict) else i.model_dump()
+            for i in (out.get("invariants") or [])}
+    for i in (g(dw, "invariants", []) or []):
+        d = dict(i) if isinstance(i, dict) else i.model_dump()
+        st = d.get("statement")
+        if st:
+            prev = invs.get(st, {})
+            merged = {**prev, **{k: v for k, v in d.items() if v not in ("", None)}}
+            merged["exits"] = sorted({*(prev.get("exits") or []), *(d.get("exits") or [])})
+            merged["tested"] = sorted({*(prev.get("tested") or []), *(d.get("tested") or [])})
+            invs[st] = merged
+    out["invariants"] = list(invs.values())
+    return out
+
+
+def _render_world(world: dict, max_edges: int = 18, max_nodes: int = 14) -> list[str]:
+    """把世界模型压成给模型看的几行。
+
+    取舍原则：只给「能改变下一步判断」的部分。
+    边的优先级：跨信任边界 > 未验证 > 其他。因为跨边界且未验证的边，
+    正是「有流、跨了边界、约束没确认」——STRIDE 定义的漏洞形态。
+    """
+    def g(o, k, d=None):
+        return o.get(k, d) if isinstance(o, dict) else getattr(o, k, d)
+
+    if not world:
+        return []
+    lines: list[str] = []
+    biz = g(world, "business", "")
+    roles = g(world, "roles", []) or []
+    flows = g(world, "dataflows", []) or []
+    nodes = g(world, "nodes", []) or []
+    edges = g(world, "edges", []) or []
+    bl = g(world, "baseline", []) or []
+    invs = g(world, "invariants", []) or []
+
+    if not (biz or roles or nodes or edges or bl):
+        return []
+
+    lines += ["## 目标世界（不是资产清单，是「谁信谁」）", ""]
+    if biz:
+        lines.append(f"- 业务：{biz}")
+    if roles:
+        lines.append(f"- 角色：{'、'.join(roles[:10])}")
+    if flows:
+        lines.append(f"- 数据流：{'；'.join(flows[:6])}")
+
+    if nodes:
+        lines.append(f"- 实体 {len(nodes)} 个（列前 {min(len(nodes), max_nodes)}）")
+        for n in nodes[:max_nodes]:
+            kind = g(n, "kind", "")
+            attrs = g(n, "attrs", "")
+            lines.append(f"  - {g(n,'id','?')}" + (f" [{kind}]" if kind else "") + (f" {attrs}" if attrs else ""))
+
+    if edges:
+        def prio(e):
+            return (0 if g(e, "boundary") and not g(e, "verified") else
+                    1 if g(e, "boundary") else
+                    2 if not g(e, "verified") else 3)
+        ordered = sorted(edges, key=prio)
+        risky = [e for e in edges if g(e, "boundary") and not g(e, "verified")]
+        lines.append(f"- 关系 {len(edges)} 条，其中**跨信任边界且未验证 {len(risky)} 条**（优先看这些）")
+        for e in ordered[:max_edges]:
+            marks = []
+            if g(e, "boundary"):
+                marks.append("跨边界")
+            marks.append("已验" if g(e, "verified") else "未验")
+            det = g(e, "detail", "")
+            lines.append(f"  - {g(e,'src','?')} --{g(e,'rel','?')}--> {g(e,'dst','?')}"
+                         f"（{'/'.join(marks)}{('：' + det) if det else ''}）")
+
+    if bl:
+        eps = {g(b, "endpoint", "") for b in bl if g(b, "endpoint", "")}
+        lines.append(f"- 基线：{len(bl)} 个样本、覆盖 {len(eps)} 个端点。"
+                     f"**没进基线的端点，你无法判断它的响应是正常还是异常。**")
+        for b in bl[-4:]:
+            lines.append(f"  - {g(b,'endpoint','?')} [{g(b,'shape','')}] → {g(b,'status','')}"
+                         f" {g(b,'body_sig','')}" + (f"（{g(b,'actor','')}）" if g(b, "actor") else ""))
+    else:
+        lines.append("- 基线：**空**。先给关键端点记几条正常响应，否则后面的「异常」都是猜的。")
+
+    if invs:
+        lines.append(f"- 不变量 {len(invs)} 条（详见下方不变量的未测出口）")
+
+    lines += ["", "世界模型每轮都要往里补，不要只写假设。补什么最有价值："
+              "**跨了信任边界、但还没实测过的边**。", ""]
+    return lines
+
+
 def _pick(obj, key, default=None):
     """同字段双形态取值。
 
@@ -667,6 +820,10 @@ def build_prompt(st: dict) -> str:
     # 未测出口必须显式列出来。真实教训：只测了 chapters/{n} 被 403 就认定
     # 「章节正文只有所有者能读」，而 AI 拼上下文、搜索、导出、统计这四个
     # 同样读正文的入口从没进过测试范围。
+    world_lines = _render_world(st.get("world") or {})
+    if world_lines:
+        lines += world_lines
+
     invs = st.get("invariants") or []
     if invs:
         lines += ["## 系统不变量（假设从这里长，不从漏洞清单长）"]
@@ -830,6 +987,19 @@ def build_prompt(st: dict) -> str:
         # 不变量放在 hypotheses 前面：顺序本身就是引导。
         # 实测 15 条假设里 13 条都是「某接口是否缺某校验」这同一个形状，
         # 一条没碰状态机、资源归属、数据生命周期——因为槽位里只给了 hypotheses。
+        # 世界模型必须出现在示例里。前几轮的教训是硬的：散文里写「你自己提假设」，
+        # 但示例 JSON 没有 observations，模型就一条观察都不交回。它照示例写，不照散文写。
+        '  "world": {'
+        '"business": "这是个什么生意：谁付钱、钱怎么流、靠什么赚钱", '
+        '"roles": ["anonymous", "user", "admin"], '
+        '"dataflows": ["user1 -owns-> chat", "chat -shared_with(read)-> user2"], '
+        '"nodes": [{"id": "user:u1", "kind": "user", "attrs": "role=user"}, '
+        '{"id": "chat:c1", "kind": "object", "attrs": "owner=u1"}], '
+        '"edges": [{"src": "chat:c1", "dst": "user:u2", "rel": "shared_with", "detail": "read", '
+        '"boundary": true, "verified": true}], '
+        '"baseline": [{"endpoint": "GET /api/v1/chats/{id}", "shape": "as collaborator", '
+        '"status": 200, "body_sig": "含 title 字段", "actor": "collab"}]'
+        '},',
         '  "invariants": [{"statement": "系统承诺什么（一句断言，如「章节正文只能由作品所有者读到」）", '
         '"stake": "违反它谁获益", "exits": ["能触碰这条不变量的所有入口"], "tested": ["已验证的入口"]}],',
         '  "hypotheses": [{"statement": "新假设", "falsify_by": "什么观测能证明它错", "origin": "从哪看出来的"}],',
@@ -849,6 +1019,10 @@ def build_prompt(st: dict) -> str:
         "- 每条假设必须有 `falsify_by`，且要具体到「一次实验就能否定」；写「待定」等于没提",
         "- `invariants` 是假设的来源。**一条不变量只测了 `exits` 里的一个入口，不算验证过**——"
         "把 `tested` 如实填上，下一轮会盯没测的出口",
+        "- `world` 每轮补增量即可，不要整块重写（会覆盖前面几轮的积累）。最该补的是"
+        "**跨了信任边界、但还没实测过的边**——那正是「有流、跨边界、约束未确认」的漏洞形态",
+        "- `baseline` 记正常响应。**没进基线的端点，你说出的「异常」都只是猜测**；"
+        "至少给「本轮的鉴权入口」和「要对比的那个端点」各记一条",
         "- 字段缺失或类型不对会被判为格式错误，下一轮会点名要求你修正",
         "",
         "工作目录就是本轮的 workspace；目标材料（源码、配置、资产清单等）在 `/root/tpctf/attachments/<target>/`。",
@@ -1000,6 +1174,13 @@ def parse_round(ws: str) -> tuple[str, list[dict], bool, list[dict], list[dict]]
             "text": o.text, "where": o.where, "kind": o.kind, "confidence": o.confidence,
         })
 
+    # 世界模型：每轮交回一份增量，落盘时并进历史累积。
+    # 独立于 observations/hypotheses —— 那两者是"过程记录"，这个是"模型"。
+    w = getattr(rr, "world", None)
+    if w is not None and any(getattr(w, f, None) for f in
+                             ("business", "roles", "dataflows", "nodes", "edges", "baseline", "invariants")):
+        _ROUND_WORLD.append(w)
+
     # 不变量同样只进上下文池，不参与判定。
     # 它的作用不是"发现"，是给下一轮一个比漏洞清单更宽的生成源。
     for inv in getattr(rr, "invariants", []) or []:
@@ -1035,6 +1216,7 @@ def parse_round(ws: str) -> tuple[str, list[dict], bool, list[dict], list[dict]]
 _ROUND_PROBLEMS: list[list[str]] = []
 _ROUND_OBSERVATIONS: list[dict] = []
 _ROUND_INVARIANTS: list[dict] = []
+_ROUND_WORLD: list = []
 
 
 def last_round_problems() -> list[str]:
@@ -1103,6 +1285,7 @@ def run_round(st: dict, state_path: str) -> None:
     ws = os.path.join(WORK_ROOT, f"orch-{st['challenge']}-r{st['round']}-{int(time.time())}")
     _ROUND_OBSERVATIONS.clear()
     _ROUND_INVARIANTS.clear()
+    _ROUND_WORLD.clear()
     gate = _install_scope_gate(st)
     if gate is not None:
         # action 必须是 connect / http_request / run_tool 三者之一，
@@ -1310,6 +1493,20 @@ def run_round(st: dict, state_path: str) -> None:
 
     # 落盘本轮不变量。按 statement 去重：同一个承诺被反复写是常态，
     # 但 exits / tested 要合并——新轮次可能补上没测过的出口，这才是价值所在。
+    # 世界模型合并。放在不变量之前：world 里也含 invariants，
+    # 先并 world 再并顶层 invariants，顶层那份是历史来源，优先级更高。
+    if _ROUND_WORLD:
+        cur_world = st.get("world") or {}
+        for delta in _ROUND_WORLD:
+            cur_world = _merge_world(
+                cur_world, delta.model_dump() if hasattr(delta, "model_dump") else delta)
+        st["world"] = cur_world
+        # world.invariants 同步回顶层，保持 _render 与已有逻辑只读一处
+        wi = cur_world.get("invariants") or []
+        if wi:
+            st["invariants"] = wi[-40:]
+        _ROUND_WORLD.clear()
+
     if _ROUND_INVARIANTS:
         inv_list = st.get("invariants") or []
         by_stmt = {str(i.get("statement", "")): i for i in inv_list}

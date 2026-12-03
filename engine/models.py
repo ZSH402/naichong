@@ -220,6 +220,87 @@ class Invariant(BaseModel):
     tested: list[str] = Field(default_factory=list)  # exits 里已经验过的
 
 
+
+class WorldNode(BaseModel):
+    """世界模型里的一个实体。
+
+    借鉴 BloodHound / Cartography 的做法：世界不是「资产清单」，是「图」。
+    区别在能力上——清单只能回答「有什么」，图能回答「从 A 能不能到 B」。
+
+    id 用带类型前缀的短串（user:u1 / chat:c1 / ep:POST:/api/v1/chats），
+    因为它同时被当作节点键和边端点，前缀让边一眼能看出方向是「谁指向谁」。
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str = Field(min_length=2)
+    kind: str = ""        # user / object / endpoint / credential / host
+    attrs: str = ""       # role=user, private=true（压成一行，控 token）
+    note: str = ""
+
+
+class WorldEdge(BaseModel):
+    """实体之间的关系。边必须回答「谁信谁」，而不是「谁和谁同属一套」。
+
+    这是与既有 assetgraph 的分界：那边是基础设施关联（同 IP、同技术栈），
+    决定「打哪里效率高」；这里是权限关系，决定「能不能提权」。
+
+    `boundary` 借自 STRIDE 的 DFD：数据流跨越信任边界时必须被约束，
+    漏洞的标准形态就是「有流、跨了边界、没约束」。标出来才知道哪条边值得查。
+
+    `verified` 区分「读代码看到的」和「实测出来的」。未验证的边是假设，
+    不能当结论——这一步是白盒误报的主要来源之一。
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    src: str = Field(min_length=2)
+    dst: str = Field(min_length=2)
+    rel: str = ""          # owns / can_read / can_write / shared_with / trusts / routes_to
+    detail: str = ""
+    boundary: bool = False
+    verified: bool = False
+
+
+class BaselineSample(BaseModel):
+    """正常长什么样。
+
+    没有基线就分不出异常——看到任何响应都会觉得「可能是正常的」。
+    这次 Open WebUI 能定性，靠的是临时造了一个对照物（授权记录 vs write_access），
+    那是运气不是机制。这里把对照物变成一等公民：
+    按 (endpoint, shape) 索引，偏离基线才是信号。
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    endpoint: str = Field(min_length=1)
+    shape: str = ""       # 请求形态：方法 + 关键参数 + 身份角色
+    status: int = 0
+    body_sig: str = ""    # 稳定特征：长度 / 关键字段值 / 是否含 marker
+    actor: str = ""       # 用什么身份取的（owner / collab / anon）
+    note: str = ""
+
+
+class World(BaseModel):
+    """目标世界认知。六件套，对应 pentest_world 的字段。
+
+    编排层此前只有 `invariants` 一块，business / roles / dataflows / baseline
+    全没有。结果是它知道「系统承诺什么」，但不知道「这个承诺值多少钱」，
+    也没有「正常」的参照物。
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    business: str = ""                        # 这是什么生意，谁付钱，钱怎么流
+    roles: list[str] = Field(default_factory=list)
+    dataflows: list[str] = Field(default_factory=list)
+    invariants: list[Invariant] = Field(default_factory=list)
+    nodes: list[WorldNode] = Field(default_factory=list)
+    edges: list[WorldEdge] = Field(default_factory=list)
+    baseline: list[BaselineSample] = Field(default_factory=list)
+    note: str = ""
+
+
 class RoundResult(BaseModel):
     """一轮的产出，对应 ROUND.md 里的 ```json 块。
 
@@ -235,6 +316,7 @@ class RoundResult(BaseModel):
     observations: list[RoundObservation] = Field(default_factory=list)
     # 系统不变量。假设从这里长出来，而不是从漏洞类型清单里长出来。
     invariants: list[Invariant] = Field(default_factory=list)
+    world: World = Field(default_factory=World)
     conclusion: str = ""
     verdicts: list[Verdict] = Field(default_factory=list)
     excluded: list[Excluded] = Field(default_factory=list)
@@ -292,6 +374,9 @@ class StateView(BaseModel):
     # 跨轮累积的系统不变量。这是"目标世界模型"的第一块实体，
     # 有了它，后一轮的假设可以从未闭合的出口长出来，而不是重新拍脑袋。
     invariants: list[Invariant] = Field(default_factory=list)
+    # 目标世界认知。与 invariants 并存而不是替换：老状态文件里只有 invariants，
+    # 直接改名会让历史 round 的状态读不进来。
+    world: World = Field(default_factory=World)
     last_summary: str = ""
     phase_switches: int = 0
     api_key: str = ""
