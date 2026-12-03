@@ -270,6 +270,25 @@ class AttackGraph:
         )
         return [{"asset_id": r[0], "paths_through": r[1]} for r in rows]
 
+    def pivot_edges(self, limit: int = 40) -> list[dict[str, Any]]:
+        """列出资产之间的跳转边，带上「这条边靠什么建立」的语义。
+
+        为什么单列一个方法：`chokepoints` 只回答「哪个节点被最多路径穿过」，
+        回答不了「这条边为什么存在」。而后者才是能打的地方——
+        同一 IP 意味着运维同源（打一台推及其余），同一证书意味着主体同源
+        （跨业务线），同一跳转目标意味着共用认证入口（改一处影响一片）。
+        三种边对应的利用手法完全不同，压成一个「路径数」就丢了。
+        """
+        rows = self._rows(
+            "MATCH (a:asset)-[p:pivots]->(b:asset)"
+            " RETURN a.asset_id, b.asset_id, p.kind, p.trusts LIMIT "
+            + str(int(limit))
+        )
+        return [
+            {"src": r[0], "dst": r[1], "kind": r[2], "trusts": r[3]}
+            for r in rows
+        ]
+
     def isolated_assets(self) -> list[dict[str, Any]]:
         """孤岛：没有任何跳转边、也没有任何发现的资产。
 

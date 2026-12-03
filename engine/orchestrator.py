@@ -55,6 +55,88 @@ PROJ = "/root/proj"
 WORK_ROOT = "/root/proj/workspace"
 
 
+def _load_asset_map(root: str, edge_limit: int = 24) -> dict:
+    """从扫描产物读资产图，转成「地图」。
+
+    为什么不并进 world 的 nodes/edges：world 里装的是模型读代码、打请求得出的
+    **判断**，每条边带 verified 标志；这里装的是采集工具从响应里算出来的**事实**
+    （同 IP、同证书、同跳转目标）。两者混在一起，「已验证」这个标志就没有意义了。
+
+    所以地图独立成段，并且在标题上写明来源——让模型知道哪部分可以直接信、
+    哪部分只能当线索。
+    """
+    if not root or AttackGraph is None:
+        return {}
+    try:
+        g = AttackGraph(root)
+        if not os.path.exists(g.db_dir):
+            g.build()
+        edges = g.pivot_edges(edge_limit)
+        if not edges:
+            return {}
+        return {
+            "edges": edges,
+            "chokepoints": g.chokepoints(6),
+            "isolated": g.summary().get("isolated", 0),
+            "pivots": g.summary().get("pivots", 0),
+        }
+    except Exception:
+        return {}
+
+
+def _render_map(amap: dict, max_edges: int = 16) -> list[str]:
+    """把资产图压成给模型看的「地图」。
+
+    边的分类按利用含义排，不按数量排：
+      redirect-target  共用认证/网关 —— 改一处影响一片，性价比最高
+      cert             同证书主体      —— 跨业务线，能横向到别的产品
+      ip / cidr        同基础设施      —— 打一台推及其余（很可能同一批运维）
+      tech             同栈同版本      —— 漏洞同源，一个 exp 能复用
+    这个顺序本身就是「先打哪条」的建议。
+    """
+    if not amap:
+        return []
+    edges = amap.get("edges") or []
+    chokes = amap.get("chokepoints") or []
+    if not edges and not chokes:
+        return []
+
+    order = ["redirect-target", "cert", "ip", "cidr", "tech", "title-hash"]
+    def rank(e):
+        k = str(e.get("kind") or "")
+        return order.index(k) if k in order else len(order)
+
+    lines = ["## 地图（资产层 · 采集工具算出的事实，不是你的判断）", ""]
+    lines.append(f"- 跳转边 {amap.get('pivots', len(edges))} 条 · 孤立资产 {amap.get('isolated', 0)} 个")
+
+    by_kind: dict[str, list] = {}
+    for e in sorted(edges, key=rank):
+        by_kind.setdefault(str(e.get("kind") or "other"), []).append(e)
+    for k in sorted(by_kind, key=lambda x: order.index(x) if x in order else len(order)):
+        group = by_kind[k]
+        why = {
+            "redirect-target": "共用认证/网关入口——改一处影响一片",
+            "cert": "同一证书主体——可跨业务线",
+            "ip": "同一主机——很可能同一批运维",
+            "cidr": "同一网段——横向空间",
+            "tech": "同栈同版本——漏洞同源，exp 可复用",
+            "title-hash": "同页面结构——同模板复制部署",
+        }.get(k, "")
+        lines.append(f"- **{k}** {len(group)} 条" + (f"（{why}）" if why else ""))
+        for e in group[:max(2, max_edges // 2)]:
+            t = e.get("trusts")
+            lines.append(f"  - {e.get('src')} → {e.get('dst')}" + (f"  trusts={t}" if t else ""))
+
+    if chokes:
+        lines.append("- **必经节点**（被最多路径穿过，打穿它们收益最高）：")
+        for c in chokes:
+            lines.append(f"  - {c.get('asset_id')}（{c.get('paths_through')} 条路径）")
+
+    lines += ["", "这些边是「它们同属一套」的证据，不是「它们之间有漏洞」的证据。"
+              "用它决定先摸哪一片，别拿它当结论。", ""]
+    return lines
+
+
 def _store_brief(root: str, limit: int = 12) -> tuple[dict, list[dict]]:
     """取当前资产概况。存储层不可用时返回空——它是辅助视图，不该阻断解题。"""
     if not root:
@@ -823,6 +905,12 @@ def build_prompt(st: dict) -> str:
     world_lines = _render_world(st.get("world") or {})
     if world_lines:
         lines += world_lines
+
+    # 资产层地图：客观采集结果，与上面的应用层认知分开摆。
+    # 白盒作业没有扫描产物，这段自然为空，不影响。
+    map_lines = _render_map(_load_asset_map(st.get("store_root", "")))
+    if map_lines:
+        lines += map_lines
 
     invs = st.get("invariants") or []
     if invs:
