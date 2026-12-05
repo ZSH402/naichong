@@ -1596,9 +1596,18 @@ def run_round(st: dict, state_path: str) -> None:
         _ROUND_WORLD.clear()
 
     if _ROUND_INVARIANTS:
-        inv_list = st.get("invariants") or []
+        # 同一个字段有两种形态：从 JSON 读回来是 dict，内存里是 Pydantic 模型。
+        # 这里原先直接 .get()，跑完一轮存盘后下一轮必 AttributeError
+        # （真机现场：Burp 验证轮在落盘阶段崩掉，'Invariant' object has no attribute 'get'）。
+        def _as_dict(x):
+            if isinstance(x, dict):
+                return x
+            return x.model_dump() if hasattr(x, "model_dump") else {}
+
+        inv_list = [_as_dict(i) for i in (st.get("invariants") or [])]
         by_stmt = {str(i.get("statement", "")): i for i in inv_list}
         for inv in _ROUND_INVARIANTS:
+            inv = _as_dict(inv)
             key = str(inv.get("statement", ""))
             if key in by_stmt:
                 cur = by_stmt[key]
